@@ -19,22 +19,22 @@ with st.sidebar:
     )
 
     st.header("2. Envelope de Reynolds (MDO)")
-    re_min = st.number_input("Re Mínimo (Ponta / Decolagem)", value=120000, step=10000)
-    re_max = st.number_input("Re Máximo (Raiz / Cruzeiro)", value=400000, step=10000)
+    re_min = st.number_input("Re Mínimo (Ponta / Decolagem)", value=140000, step=10000)
+    re_max = st.number_input("Re Máximo (Raiz / Cruzeiro)", value=380000, step=10000)
     n_re = st.slider("Quantidade de Análises de Reynolds", 3, 9, 5, 1)
     re_list = [int(r) for r in np.linspace(re_min, re_max, n_re)]
     st.caption(f"Estações avaliadas: `{', '.join(map(str, re_list))}`")
 
     st.header("3. Restrições Geométricas e Estabilidade")
-    min_max_tc = st.slider("Espessura Máx. Mínima (% corda)", 8.0, 18.0, 11.5, 0.5) / 100.0
-    max_max_tc = st.slider("Espessura Máx. Limite (% corda)", 10.0, 22.0, 15.0, 0.5) / 100.0
+    min_max_tc = st.slider("Espessura Máx. Mínima (% corda)", 8.0, 18.0, 11.0, 0.5) / 100.0
+    max_max_tc = st.slider("Espessura Máx. Limite (% corda)", 10.0, 22.0, 15.5, 0.5) / 100.0
     spar_x = st.slider("Posição da Longarina (% corda)", 15, 45, 30, 5) / 100.0
-    min_spar_tc = st.slider("Espessura Mín. na Longarina (% corda)", 6.0, 16.0, 10.5, 0.5) / 100.0
-    min_te_tc = st.number_input("Espessura Mín. Bordo de Fuga em 95%c", value=0.004, step=0.001, format="%.3f")
-    min_cm = st.number_input("Limite de Momento Picador (Cm mín.)", value=-0.35, step=0.02)
+    min_spar_tc = st.slider("Espessura Mín. na Longarina (% corda)", 6.0, 16.0, 10.0, 0.5) / 100.0
+    min_te_tc = st.number_input("Espessura Mín. Bordo de Fuga em 95%c", value=0.002, step=0.001, format="%.3f")
+    min_cm = st.number_input("Limite de Momento Picador (Cm mín.)", value=-0.38, step=0.02)
 
-    st.header("4. Objetivo da Missão")
-    peso_cl = st.slider("Peso Sustentação Máxima (CL_max)", 0.0, 1.0, 0.65, 0.05)
+    st.header("4. Objetivo da Missão (Foco em CL)")
+    peso_cl = st.slider("Peso Curva de Sustentação (CL_max + Área CL)", 0.0, 1.0, 0.85, 0.05)
     peso_ld = round(1.0 - peso_cl, 2)
     st.caption(f"Peso Eficiência Aerodinâmica (CL/CD): **{peso_ld:.2f}**")
     max_fev = st.slider("Máximo de Avaliações do Otimizador", 200, 1200, 450, 50)
@@ -45,7 +45,7 @@ def get_polar_from_coords(coords, re):
         for x, y in coords:
             tmp.write(f"  {x:.6f}  {y:.6f}\n")
         path = tmp.name
-    pol = run_xfoil_polar(path, re, alpha_seq=(-2.0, 19.0, 1.0), ncrit=7)
+    pol = run_xfoil_polar(path, re, alpha_seq=(0.0, 20.0, 1.0), ncrit=7)
     os.remove(path)
     return pol
 

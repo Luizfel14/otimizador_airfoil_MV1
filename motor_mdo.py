@@ -40,7 +40,7 @@ def fit_initial_bezier(upper_orig, lower_orig, degree=8):
 
     def fit_side(target_pts, is_upper):
         y_te = target_pts[-1, 1]
-        interp = interp1d(target_pts[:, 0], target_pts[:, 1], kind='cubic', fill_value="extrapolate")
+        interp = interp1d(target_pts[:, 0], target_pts[:, 1], kind="cubic", fill_value="extrapolate")
         y1_init = 0.08 if is_upper else -0.04
         y_init = np.concatenate(([y1_init], interp(x_fixed_interior)))
 
@@ -63,7 +63,7 @@ def check_mdo_geometry(upper_curve, lower_curve, mdo_specs):
     yl = np.interp(x_grid, lower_curve[:, 0], lower_curve[:, 1])
     thickness = yu - yl
 
-    if np.min(thickness) <= 0.0005:
+    if np.min(thickness) <= 0.0003:
         return False, 1e4
 
     max_tc = np.max(thickness)
@@ -82,7 +82,7 @@ def check_mdo_geometry(upper_curve, lower_curve, mdo_specs):
 
     return (penalty == 0.0), penalty
 
-def run_xfoil_polar(dat_path, reynolds, alpha_seq=(0.0, 18.0, 1.5), ncrit=7):
+def run_xfoil_polar(dat_path, reynolds, alpha_seq=(2.0, 19.0, 1.5), ncrit=7):
     polar_file = dat_path + ".pol"
     if os.path.exists(polar_file):
         os.remove(polar_file)
@@ -92,7 +92,7 @@ G F
 
 LOAD {dat_path}
 PPAR
-N 220
+N 200
 
 
 PANE
@@ -117,7 +117,7 @@ QUIT
             input=commands.encode("ascii"),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=8
+            timeout=9
         )
     except Exception:
         return None
@@ -138,23 +138,56 @@ QUIT
                     continue
     os.remove(polar_file)
 
-    if len(data) < 6:
+    if len(data) < 5:
         return None
     return np.array(data)
+
+def evaluate_cl_curve(polar, mdo_specs, weights):
+    alphas = polar[:, 0]
+    cl_vals = polar[:, 1]
+    cd_vals = polar[:, 2]
+    cm_vals = polar[:, 3]
+
+    idx_max = np.argmax(cl_vals)
+    cl_max = cl_vals[idx_max]
+    alpha_stall = alphas[idx_max]
+
+    mask_oper = (alphas >= 4.0) & (alphas <= 16.0)
+    cl_medio_oper = np.mean(cl_vals[mask_oper]) if np.any(mask_oper) else np.mean(cl_vals)
+
+    if idx_max < len(cl_vals) - 1:
+        cl_pos_estol = cl_vals[idx_max + 1]
+        queda_estol = max(0.0, cl_max - cl_pos_estol)
+    else:
+        queda_estol = 0.0
+
+    bonus_alpha = 0.03 * min(alpha_stall, 18.0)
+
+    mask_voo = (cl_vals >= 1.2) & (cl_vals <= 1.8)
+    ld_operacional = np.mean(cl_vals[mask_voo] / cd_vals[mask_voo]) if np.any(mask_voo) else np.max(cl_vals / cd_vals) * 0.7
+
+    cm_min = np.min(cm_vals)
+    cm_penalty = 0.0
+    if cm_min < mdo_specs["min_cm"]:
+        cm_penalty = 20.0 * (mdo_specs["min_cm"] - cm_min) ** 2
+
+    score_curva_cl = (1.25 * cl_max) + (0.65 * cl_medio_oper) + bonus_alpha - (0.8 * queda_estol)
+    score_total = (weights["cl_max"] * score_curva_cl) + (weights["ld_max"] * (ld_operacional / 40.0)) - cm_penalty
+    return score_total
 
 def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights, bezier_degree=8, max_fev=450, progress_callback=None):
     x_cp, yu_base, yu_te, yl_base, yl_te = fit_initial_bezier(upper_orig, lower_orig, degree=bezier_degree)
     n_vars_side = len(yu_base)
     x0 = np.concatenate((yu_base, yl_base))
 
-    bounds = [(val - 0.06, val + 0.06) for val in x0]
+    bounds = [(val - 0.065, val + 0.065) for val in x0]
 
     best_score = -1e9
     best_x = x0.copy()
     history = []
     eval_count = [0]
 
-    def objective(vars_vec):
+    def objective(vars_vec, enforce_geo=True):
         eval_count[0] += 1
         yu = vars_vec[:n_vars_side]
         yl = vars_vec[n_vars_side:]
@@ -166,7 +199,7 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights, bezier
         lower_curve = bezier_curve(cp_l, n_points=105)
 
         is_valid, geo_penalty = check_mdo_geometry(upper_curve, lower_curve, mdo_specs)
-        if not is_valid:
+        if enforce_geo and not is_valid:
             return 100.0 + geo_penalty
 
         airfoil_coords = np.vstack((upper_curve[::-1], lower_curve[1:]))
@@ -177,33 +210,20 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights, bezier
             tmp_path = tmp.name
 
         total_fitness = 0.0
+        valid_re = 0
         for re in re_list:
-            polar = run_xfoil_polar(tmp_path, re, alpha_seq=(0.0, 18.0, 1.5), ncrit=7)
-            if polar is None:
-                os.remove(tmp_path)
-                return 100.0
-
-            cl_vals = polar[:, 1]
-            cd_vals = polar[:, 2]
-            cm_vals = polar[:, 3]
-
-            cl_max = np.max(cl_vals)
-
-            mask_voo = (cl_vals >= 1.1) & (cl_vals <= 1.7)
-            if np.any(mask_voo):
-                ld_operacional = np.mean(cl_vals[mask_voo] / cd_vals[mask_voo])
-            else:
-                ld_operacional = np.max(cl_vals / cd_vals) * 0.7
-
-            cm_min = np.min(cm_vals)
-            cm_penalty = 0.0
-            if cm_min < mdo_specs["min_cm"]:
-                cm_penalty = 25.0 * (mdo_specs["min_cm"] - cm_min) ** 2
-
-            re_score = (weights["cl_max"] * cl_max) + (weights["ld_max"] * (ld_operacional / 45.0)) - cm_penalty
-            total_fitness += re_score / len(re_list)
+            polar = run_xfoil_polar(tmp_path, re, alpha_seq=(2.0, 19.0, 1.5), ncrit=7)
+            if polar is not None:
+                re_score = evaluate_cl_curve(polar, mdo_specs, weights)
+                total_fitness += re_score
+                valid_re += 1
 
         os.remove(tmp_path)
+
+        if valid_re == 0:
+            return 100.0
+
+        total_fitness = (total_fitness / valid_re) - (geo_penalty if not enforce_geo else 0.0)
 
         nonlocal best_score, best_x
         if total_fitness > best_score:
@@ -215,9 +235,8 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights, bezier
 
         return -total_fitness
 
-    base_score = -objective(x0)
+    base_score = -objective(x0, enforce_geo=False)
 
-    # Estágio 1: Exploração global (Differential Evolution)
     pop_size = 10
     n_dim = len(x0)
     init_pop = np.clip(
@@ -237,7 +256,6 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights, bezier
         polish=False
     )
 
-    # Estágio 2: Refinamento local (Powell)
     rem_fev = max(80, max_fev - eval_count[0])
     minimize(
         objective,
