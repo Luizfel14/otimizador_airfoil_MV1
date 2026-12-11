@@ -8,14 +8,24 @@ from motor_mdo import load_selig_from_lines, run_optimization
 st.set_page_config(page_title="Otimizador MDO Aerodesign", layout="wide")
 st.title("Otimizador Paramétrico de Aerofólios (Bézier + XFOIL Multi-Re)")
 st.markdown("Carregue um perfil baseline (`.dat`), defina os Reynolds, as restrições e o objetivo. "
-            "Os ganhos são medidos **em relação ao baseline Bézier**, nos mesmos Re, NCrit e Mach.")
+            "Os ganhos são medidos **em relação ao baseline** (perfil original exato no Hicks-Henne), nos mesmos Re, NCrit e Mach.")
 
 with st.sidebar:
     st.header("1. Perfil e Parametrização")
     uploaded_file = st.file_uploader("Upload do arquivo .dat (Selig)", type=["dat", "txt"])
-    bezier_degree = st.select_slider("Grau da Curva de Bézier", options=[6, 8, 10], value=8,
-                                     help="Grau 6 = 10 variáveis | Grau 8 = 14 | Grau 10 = 18")
-    delta = st.slider("Deslocamento máx. dos pontos de controle (fração da corda)", 0.02, 0.10, 0.065, 0.005)
+    metodo_txt = st.radio("Parametrização", ["Bézier", "Hicks-Henne sobre o perfil original"],
+                          help="Hicks-Henne: baseline = perfil original exato + lombadas suaves. "
+                               "Bézier: baseline = ajuste Bézier do perfil.")
+    metodo = "hicks-henne" if metodo_txt.startswith("Hicks") else "bezier"
+    if metodo == "hicks-henne":
+        n_lombadas = st.slider("Lombadas por lado", 4, 10, 6, 1, help="Variáveis = 2 × lombadas")
+        amp_max = st.slider("Amplitude máx. de cada lombada (% corda)", 0.2, 3.0, 1.0, 0.1) / 100.0
+        bezier_degree, delta = 10, 0.065
+    else:
+        bezier_degree = st.select_slider("Grau da Curva de Bézier", options=[8, 10, 12], value=10,
+                                         help="Grau 8 = 14 variáveis | Grau 10 = 18 | Grau 12 = 22")
+        delta = st.slider("Deslocamento máx. dos pontos de controle (fração da corda)", 0.02, 0.10, 0.065, 0.005)
+        n_lombadas, amp_max = 6, 0.01
 
     st.header("2. Reynolds e condições do XFOIL")
     re_txt = st.text_input("Lista de Reynolds (separados por vírgula)", "200000, 300000, 400000",
@@ -91,6 +101,7 @@ if st.button("Iniciar Otimização Multi-Reynolds", type="primary"):
     try:
         with st.spinner("Rodando XFOIL..."):
             res = run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights,
+                                   metodo=metodo, n_lombadas=n_lombadas, amp_max=amp_max,
                                    bezier_degree=bezier_degree, max_fev=max_fev, pop_size=pop_size,
                                    delta=delta, ncrit=ncrit, mach=mach, cl_cruz=cl_c, tol_ld=tol_ld,
                                    n_threads=n_threads, seed=int(seed), progress_callback=update_ui)
@@ -104,8 +115,10 @@ if res is None:
     st.stop()
 
 barra_ok = res["best_score"]
-st.success(f"Concluído em {res['n_avaliacoes']} avaliações. Score: 0 (baseline) → {barra_ok:+.4f}. "
-           f"Erro do ajuste Bézier ao original: máx {res['erro_ajuste']['max']*100:.3f}% c, "
+st.success(f"Concluído em {res['n_avaliacoes']} avaliações. Score confirmado: 0 (baseline) → {barra_ok:+.4f} "
+           f"(na busca: {res.get('score_busca', barra_ok):+.4f}). "
+           f"Parametrização: {res.get('metodo', 'Bézier')}. "
+           f"Desvio do baseline ao original: máx {res['erro_ajuste']['max']*100:.3f}% c, "
            f"RMS {res['erro_ajuste']['rms']*100:.3f}% c.")
 
 st.subheader("Resumo por Reynolds")
@@ -115,9 +128,9 @@ c1, c2 = st.columns([2, 1])
 with c1:
     cp_u, cp_l = res["control_points"]
     fig, ax = plt.subplots(figsize=(9, 3.8))
-    ax.plot(*res["base_coords"].T, "k--", lw=1.5, label="Baseline (Bézier)")
+    ax.plot(*res["base_coords"].T, "k--", lw=1.5, label="Baseline")
     ax.plot(*res["opt_coords"].T, "b-", lw=2.2, label="Otimizado")
-    ax.scatter(*cp_u.T, color="red", s=22, zorder=5, label="Pontos de controle")
+    ax.scatter(*cp_u.T, color="red", s=22, zorder=5, label="Pontos de controle / picos das lombadas")
     ax.scatter(*cp_l.T, color="red", s=22, zorder=5)
     ax.axvline(spar_x, color="orange", ls=":", label=f"Longarina ({spar_x*100:.0f}%c)")
     ax.set_xlabel("x / c"); ax.set_ylabel("y / c"); ax.axis("equal")
@@ -125,9 +138,9 @@ with c1:
     st.pyplot(fig)
 with c2:
     st.subheader("Exportar")
-    st.download_button("Baixar perfil OTIMIZADO (.dat)", dat_txt("MDO-BEZIER-OPTIMIZED", res["opt_coords"]),
+    st.download_button("Baixar perfil OTIMIZADO (.dat)", dat_txt("MDO-OPTIMIZED", res["opt_coords"]),
                        file_name="perfil_MDO_otimizado.dat", mime="text/plain")
-    st.download_button("Baixar BASELINE Bézier (.dat)", dat_txt("MDO-BEZIER-BASE", res["base_coords"]),
+    st.download_button("Baixar BASELINE (.dat)", dat_txt("MDO-BASE", res["base_coords"]),
                        file_name="perfil_MDO_baseline.dat", mime="text/plain")
     st.caption("Compare os dois no XFLR5 com o mesmo NCrit e Mach usados aqui.")
 

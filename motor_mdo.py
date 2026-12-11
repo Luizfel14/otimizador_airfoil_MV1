@@ -40,6 +40,12 @@ ALFA_PADRAO = ((0.0, 8.0, 1.0), (8.5, 21.0, 0.5))
 # Nº de painéis via PPAR. None = usa o padrão do XFOIL (160), sem passar pelo
 # menu PPAR (o xfoil do Ubuntu pode travar nele).
 N_PAINEIS = None
+# Uma polar normal leva ~1-2 s. Candidatos que não convergem podem travar o XFOIL
+# por muito tempo; acima deste limite (s) a polar é cortada.
+TIMEOUT_XFOIL = 15
+N_PONTOS = 120        # pontos por lado do perfil: o MESMO na busca e na avaliação final
+TOP_K = 8             # nº de melhores candidatos reavaliados no fim
+ARQ_PARCIAL = "melhor_parcial.dat"   # gravado na pasta onde o app roda
 FALHA = 10.0                  # valor devolvido ao otimizador para candidato inválido
 
 
@@ -81,41 +87,81 @@ def _interp_lado(pts):
     return interp1d(x, pts[idx, 1], kind="cubic", fill_value="extrapolate")
 
 
-def fit_initial_bezier(upper_orig, lower_orig, degree=8):
-    beta_cp = np.linspace(0, np.pi, degree)
-    x_fixed_interior = 0.5 * (1 - np.cos(beta_cp[1:-1]))
-    x_cp = np.concatenate(([0.0, 0.0], x_fixed_interior, [1.0]))
+def _dist_curva(curva, pts):
+    """Vetores (dx, dy) de cada ponto alvo ao ponto mais próximo da curva densa."""
+    d2 = ((pts[:, None, :] - curva[None, :, :]) ** 2).sum(axis=2)
+    k = np.argmin(d2, axis=1)
+    return pts - curva[k]
 
-    def fit_side(target_pts, is_upper):
-        y_te = target_pts[-1, 1]
-        interp = _interp_lado(target_pts)
-        y1_init = 0.08 if is_upper else -0.04
-        y_init = np.concatenate(([y1_init], interp(x_fixed_interior)))
 
-        def res_fn(y_p):
-            cp = np.column_stack((x_cp, np.concatenate(([0.0], y_p, [y_te]))))
-            c = bezier_curve(cp, 130)
-            w = np.where(c[:, 0] < 0.05, 2.5, 1.0)
-            return (c[:, 1] - interp(c[:, 0])) * w
+def _x_de_pesos(w, n):
+    """x dos pontos de controle P2..P(n-1), crescentes entre 0 e 1, a partir de
+    pesos livres w (n-2 valores). P0 e P1 ficam em x = 0 e Pn em x = 1."""
+    g = np.exp(np.concatenate((w, [0.0])))      # n-1 intervalos entre P1 e Pn
+    return np.cumsum(g / g.sum())[:-1]
 
-        res = least_squares(res_fn, y_init, max_nfev=2000)
-        return res.x, y_te
 
-    yu, yu_te = fit_side(upper_orig, True)
-    yl, yl_te = fit_side(lower_orig, False)
-    return x_cp, yu, yu_te, yl, yl_te
+def _ajustar_lado(target, grau, x_livre=True, n_denso=1500):
+    """Ajusta um lado (BA -> BF) do perfil por Bézier de grau `grau`.
+    P0 = (0,0) e P1 = (0,y1) dão tangente vertical no BA; Pn = (1, y_te).
+    1ª etapa: só y, com x em espaçamento cosseno (como na versão antiga).
+    2ª etapa (x_livre): x e y livres, minimizando a DISTÂNCIA perpendicular
+    aos pontos do arquivo, com peso maior perto do BA."""
+    n = grau
+    y_te = target[-1, 1]
+    interp = _interp_lado(target)
+    x_cos = 0.5 * (1 - np.cos(np.linspace(0, np.pi, n)[1:-1]))
+    y1_ini = np.sign(np.mean(target[:, 1]) + 1e-9) * 0.04
+    pts = target[(target[:, 0] > 1e-6)]
+    peso = np.where(pts[:, 0] < 0.05, 3.0, 1.0)[:, None]
+
+    def curva(x_int, y_int, n_pts=n_denso):
+        cp = np.column_stack((np.concatenate(([0.0, 0.0], x_int, [1.0])),
+                              np.concatenate(([0.0], y_int, [y_te]))))
+        return bezier_curve(cp, n_pts)
+
+    def res_y(y_int):
+        return (_dist_curva(curva(x_cos, y_int), pts) * peso).ravel()
+
+    y_ini = np.concatenate(([y1_ini], interp(x_cos)))
+    r1 = least_squares(res_y, y_ini, max_nfev=3000)
+    if not x_livre:
+        return np.concatenate(([0.0, 0.0], x_cos, [1.0])), r1.x, y_te
+
+    # pesos iniciais que reproduzem o espaçamento cosseno
+    gaps = np.diff(np.concatenate(([0.0], x_cos, [1.0])))
+    w_ini = np.log(gaps[:-1] / gaps[-1])
+
+    def res_xy(z):
+        w, y_int = z[:n - 2], z[n - 2:]
+        return (_dist_curva(curva(_x_de_pesos(w, n), y_int), pts) * peso).ravel()
+
+    r2 = least_squares(res_xy, np.concatenate((w_ini, r1.x)), max_nfev=4000)
+    x_int = _x_de_pesos(r2.x[:n - 2], n)
+    return np.concatenate(([0.0, 0.0], x_int, [1.0])), r2.x[n - 2:], y_te
+
+
+def fit_initial_bezier(upper_orig, lower_orig, degree=10, x_livre=True):
+    """Devolve (x_cp, yu, yu_te, yl, yl_te). x_cp é uma tupla (x_cp_sup, x_cp_inf),
+    porque com x livre cada lado tem seus próprios x de pontos de controle."""
+    xu, yu, yu_te = _ajustar_lado(upper_orig, degree, x_livre)
+    xl, yl, yl_te = _ajustar_lado(lower_orig, degree, x_livre)
+    return (xu, xl), yu, yu_te, yl, yl_te
+
+
+def _lados(x_cp):
+    return x_cp if isinstance(x_cp, tuple) else (x_cp, x_cp)
 
 
 def erro_ajuste(upper_orig, lower_orig, x_cp, yu, yu_te, yl, yl_te):
-    """Desvio máximo e RMS (em fração da corda) entre o Bézier e o original."""
-    erros = []
-    for pts, y, y_te in ((upper_orig, yu, yu_te), (lower_orig, yl, yl_te)):
-        c = _curva(x_cp, y, y_te, 400)
-        dentro = (pts[:, 0] > 0.002) & (pts[:, 0] < 0.998)
-        y_bez = np.interp(pts[dentro, 0], c[:, 0], c[:, 1])
-        erros.append(pts[dentro, 1] - y_bez)
-    e = np.concatenate(erros)
-    return {"max": float(np.max(np.abs(e))), "rms": float(np.sqrt(np.mean(e ** 2)))}
+    """Desvio máximo e RMS (fração da corda), medido na perpendicular à curva."""
+    xu, xl = _lados(x_cp)
+    e = []
+    for pts, xc, y, y_te in ((upper_orig, xu, yu, yu_te), (lower_orig, xl, yl, yl_te)):
+        d = _dist_curva(_curva(xc, y, y_te, 3000), pts)
+        e.append(np.hypot(d[:, 0], d[:, 1]))
+    e = np.concatenate(e)
+    return {"max": float(np.max(e)), "rms": float(np.sqrt(np.mean(e ** 2)))}
 
 
 def _curva(x_cp, y_int, y_te, n_points):
@@ -124,8 +170,9 @@ def _curva(x_cp, y_int, y_te, n_points):
 
 
 def montar_perfil(x_cp, yu, yu_te, yl, yl_te, n_points=120):
-    up = _curva(x_cp, yu, yu_te, n_points)
-    lo = _curva(x_cp, yl, yl_te, n_points)
+    xu, xl = _lados(x_cp)
+    up = _curva(xu, yu, yu_te, n_points)
+    lo = _curva(xl, yl, yl_te, n_points)
     return up, lo, np.vstack((up[::-1], lo[1:]))
 
 
@@ -185,7 +232,7 @@ def comandos_xfoil(reynolds, alfas=ALFA_PADRAO, ncrit=NCRIT_PADRAO, mach=MACH_PA
 
 
 def run_xfoil_polar(coords, reynolds, alfas=ALFA_PADRAO, ncrit=NCRIT_PADRAO,
-                    mach=MACH_PADRAO, timeout=60):
+                    mach=MACH_PADRAO, timeout=TIMEOUT_XFOIL):
     """Roda o XFOIL numa pasta temporária própria (nomes curtos, seguro em
     paralelo). Devolve array [alfa, Cl, Cd, Cm] ordenado por alfa, ou None."""
     pasta = tempfile.mkdtemp(prefix="xf_")
@@ -222,7 +269,28 @@ def run_xfoil_polar(coords, reynolds, alfas=ALFA_PADRAO, ncrit=NCRIT_PADRAO,
         return None
     data = np.array(data)
     _, idx = np.unique(data[:, 0], return_index=True)
-    return data[idx]
+    return limpar_polar(data[idx])
+
+
+def limpar_polar(p, salto=0.10, max_remover=3):
+    """Remove pontos espúrios do XFOIL: valores absurdos e picos isolados
+    (ponto que foge mais de `salto` em Cl da reta entre os vizinhos)."""
+    ok = np.all(np.isfinite(p), axis=1) & (p[:, 1] < 3.2) & (p[:, 2] > 0.003)
+    p = p[ok]
+    for _ in range(max_remover):
+        if len(p) < 6:
+            break
+        a, cl = p[:, 0], p[:, 1]
+        desvio = np.zeros(len(p))
+        for i in range(1, len(p) - 1):
+            if a[i + 1] - a[i - 1] <= 2.5:
+                esperado = cl[i - 1] + (cl[i + 1] - cl[i - 1]) * (a[i] - a[i - 1]) / (a[i + 1] - a[i - 1])
+                desvio[i] = abs(cl[i] - esperado)
+        j = int(np.argmax(desvio))
+        if desvio[j] <= salto:
+            break
+        p = np.delete(p, j, axis=0)
+    return p if len(p) >= 6 else None
 
 
 # ----------------------------------------------------------------------------
@@ -271,27 +339,109 @@ def avaliar_perfil(coords, re_list, xf_kw, cl_cruz):
 
 
 # ----------------------------------------------------------------------------
+# Parametrizações
+# ----------------------------------------------------------------------------
+def _reamostrar_lado(pts, n):
+    """Reamostra um lado (BA -> BF) em n pontos com espaçamento cosseno,
+    por spline cúbica no próprio x (mantém a forma original)."""
+    xs = 0.5 * (1 - np.cos(np.linspace(0, np.pi, n)))
+    return np.column_stack((xs, _interp_lado(pts)(xs)))
+
+
+def hicks_henne(x, h, largura=3.0):
+    """Lombada de Hicks-Henne: vale 0 no BA e no BF e 1 em x = h."""
+    x = np.clip(x, 1e-9, 1.0)
+    return np.sin(np.pi * x ** (np.log(0.5) / np.log(h))) ** largura
+
+
+def parametrizacao_bezier(upper_orig, lower_orig, grau=10, delta=0.065):
+    x_cp, yu0, yu_te, yl0, yl_te = fit_initial_bezier(upper_orig, lower_orig, grau)
+    n = len(yu0)
+
+    def montar(v):
+        return montar_perfil(x_cp, v[:n], yu_te, v[n:], yl_te, N_PONTOS)
+
+    def pontos(v):
+        xu, xl = _lados(x_cp)
+        return (np.column_stack((xu, np.concatenate(([0.0], v[:n], [yu_te])))),
+                np.column_stack((xl, np.concatenate(([0.0], v[n:], [yl_te])))))
+
+    x0 = np.concatenate((yu0, yl0))
+    return {"nome": f"Bézier grau {grau}", "x0": x0,
+            "bounds": [(a - delta, a + delta) for a in x0],
+            "montar": montar, "pontos": pontos,
+            "ajuste": erro_ajuste(upper_orig, lower_orig, x_cp, yu0, yu_te, yl0, yl_te)}
+
+
+def parametrizacao_hicks_henne(upper_orig, lower_orig, n_lombadas=6, amp_max=0.01,
+                               picos=None, largura=3.0):
+    """Perfil = original EXATO + soma de lombadas de Hicks-Henne em cada lado.
+    Variáveis: amplitude de cada lombada (fração da corda), limitada a ±amp_max.
+    Com todas as amplitudes zero, o perfil é o original (baseline = S1223 real)."""
+    up0 = _reamostrar_lado(upper_orig, N_PONTOS)
+    lo0 = _reamostrar_lado(lower_orig, N_PONTOS)
+    if picos is None:  # mais lombadas perto do BA, onde o estol é decidido
+        picos = 0.5 * (1 - np.cos(np.linspace(0, np.pi, n_lombadas + 2)[1:-1]))
+        picos = np.clip(picos, 0.03, 0.95)
+    picos = np.asarray(picos)
+    B_up = np.array([hicks_henne(up0[:, 0], h, largura) for h in picos])  # (n, N)
+    B_lo = np.array([hicks_henne(lo0[:, 0], h, largura) for h in picos])
+    n = len(picos)
+
+    def montar(v):
+        up, lo = up0.copy(), lo0.copy()
+        up[:, 1] += v[:n] @ B_up
+        lo[:, 1] += v[n:] @ B_lo
+        return up, lo, np.vstack((up[::-1], lo[1:]))
+
+    def pontos(v):
+        up, lo, _ = montar(v)
+        return (np.column_stack((picos, np.interp(picos, up[:, 0], up[:, 1]))),
+                np.column_stack((picos, np.interp(picos, lo[:, 0], lo[:, 1]))))
+
+    return {"nome": f"Hicks-Henne ({n} lombadas por lado, ±{amp_max*100:.1f}% c)",
+            "x0": np.zeros(2 * n), "bounds": [(-amp_max, amp_max)] * (2 * n),
+            "montar": montar, "pontos": pontos,
+            "ajuste": erro_ajuste_reamostragem(upper_orig, lower_orig, up0, lo0)}
+
+
+def erro_ajuste_reamostragem(upper_orig, lower_orig, up0, lo0):
+    erros = []
+    for pts, c in ((upper_orig, up0), (lower_orig, lo0)):
+        dentro = (pts[:, 0] > 0.002) & (pts[:, 0] < 0.998)
+        erros.append(pts[dentro, 1] - np.interp(pts[dentro, 0], c[:, 0], c[:, 1]))
+    e = np.concatenate(erros)
+    return {"max": float(np.max(np.abs(e))), "rms": float(np.sqrt(np.mean(e ** 2)))}
+
+
+# ----------------------------------------------------------------------------
 # Otimização
 # ----------------------------------------------------------------------------
 def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights,
-                     bezier_degree=8, max_fev=1200, pop_size=20, delta=0.065,
+                     metodo="bezier", n_lombadas=6, amp_max=0.01,
+                     bezier_degree=10, max_fev=1200, pop_size=20, delta=0.065,
                      ncrit=NCRIT_PADRAO, mach=MACH_PADRAO, cl_cruz=(1.0, 1.6),
                      tol_ld=0.03, n_threads=4, seed=42, progress_callback=None):
     """
     weights: {"cl_max": peso do ganho de CLmax, "ld_max": peso do ganho de L/D,
               "estol": peso da penalidade de estol brusco (opcional, padrão 0.2)}
     tol_ld:  perda de L/D de cruzeiro tolerada sem penalidade (0.03 = 3 %).
+    metodo:  "hicks-henne" (baseline = perfil original exato) ou "bezier".
     """
     xf_kw = {"ncrit": ncrit, "mach": mach}
-    x_cp, yu0, yu_te, yl0, yl_te = fit_initial_bezier(upper_orig, lower_orig, bezier_degree)
-    ajuste = erro_ajuste(upper_orig, lower_orig, x_cp, yu0, yu_te, yl0, yl_te)
-    n_side = len(yu0)
-    x0 = np.concatenate((yu0, yl0))
-    bounds = [(v - delta, v + delta) for v in x0]
+    if metodo == "bezier":
+        par = parametrizacao_bezier(upper_orig, lower_orig, bezier_degree, delta)
+    else:
+        par = parametrizacao_hicks_henne(upper_orig, lower_orig, n_lombadas, amp_max)
+    x0, bounds, montar, ajuste = par["x0"], par["bounds"], par["montar"], par["ajuste"]
     w_estol = weights.get("estol", 0.2)
 
     # --- referência: baseline Bézier em cada Re ---
-    _, _, base_coords = montar_perfil(x_cp, yu0, yu_te, yl0, yl_te)
+    up_b, lo_b, base_coords = montar(x0)
+    ok_b, _ = check_mdo_geometry(up_b, lo_b, mdo_specs)
+    if not ok_b:
+        raise RuntimeError("O próprio baseline viola as restrições geométricas (espessura "
+                           "máx., longarina ou bordo de fuga). Afrouxe-as na barra lateral.")
     ref = avaliar_perfil(base_coords, re_list, xf_kw, cl_cruz)
     falhou = [re for re, r in zip(re_list, ref) if r is None or not r[1]["capturado"]]
     if falhou:
@@ -300,7 +450,8 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights,
     ref_m = [r[1] for r in ref]
 
     lock = threading.Lock()
-    estado = {"n": 0, "best": 0.0, "best_x": x0.copy(), "hist": [(0, 0.0)]}
+    estado = {"fase": "de", "n": 0, "best": 0.0, "best_x": x0.copy(), "hist": [(0, 0.0)],
+              "top": []}  # (score, vetor) dos melhores, para reavaliar no fim
 
     def score_de(metricas):
         g_cl, g_ld, pen = [], [], 0.0
@@ -316,10 +467,17 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights,
         return (weights["cl_max"] * np.mean(g_cl) + weights["ld_max"] * np.mean(g_ld) - pen)
 
     def objective(v):
+        try:
+            return _objective(v)
+        finally:
+            if estado["fase"] == "powell":   # Powell roda na thread principal
+                progresso()
+
+    def _objective(v):
         with lock:
             estado["n"] += 1
             n = estado["n"]
-        up, lo, coords = montar_perfil(x_cp, v[:n_side], yu_te, v[n_side:], yl_te, 105)
+        up, lo, coords = montar(v)
         ok, geo_pen = check_mdo_geometry(up, lo, mdo_specs)
         if not ok:
             return FALHA + geo_pen
@@ -328,9 +486,15 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights,
             return FALHA  # não convergiu ou não passou do estol em algum Re
         s = score_de([r[1] for r in res])
         with lock:
+            estado["top"].append((s, v.copy()))
+            estado["top"] = sorted(estado["top"], key=lambda t: -t[0])[:TOP_K]
             if s > estado["best"]:
                 estado["best"], estado["best_x"] = s, v.copy()
                 estado["hist"].append((n, s))
+                try:  # salva o melhor até agora, para não perder nada se parar
+                    salvar_dat(coords, ARQ_PARCIAL, f"MDO-PARCIAL score={s:+.4f} aval={n}")
+                except OSError:
+                    pass
         return -s
 
     def progresso(*_a, **_k):
@@ -348,21 +512,36 @@ def run_optimization(upper_orig, lower_orig, re_list, mdo_specs, weights,
                                polish=False, seed=seed, updating="deferred",
                                workers=pool.map, callback=progresso)
 
+    estado["fase"] = "powell"
     restante = max(60, max_fev - estado["n"])
     minimize(objective, estado["best_x"], method="Powell", bounds=bounds,
-             callback=progresso,
              options={"maxiter": 30, "maxfev": restante, "ftol": 1e-4})
+    estado["fase"] = "fim"
     progresso()
 
-    bx = estado["best_x"]
-    _, _, opt_coords = montar_perfil(x_cp, bx[:n_side], yu_te, bx[n_side:], yl_te)
-    opt = avaliar_perfil(opt_coords, re_list, xf_kw, cl_cruz)
+    # --- reavaliação dos melhores, um por vez e com folga de tempo ---
+    # Protege contra o otimizador ter "explorado" um resultado espúrio do XFOIL:
+    # só vale o score que se repete numa segunda rodada.
+    xf_final = dict(xf_kw, timeout=max(40, TIMEOUT_XFOIL))
+    confirmados = []
+    for s_busca, v in estado["top"]:
+        _, _, c = montar(v)
+        res = avaliar_perfil(c, re_list, xf_final, cl_cruz)
+        if any(r is None or not r[1]["capturado"] for r in res):
+            continue
+        confirmados.append((score_de([r[1] for r in res]), s_busca, v, c, res))
+    if confirmados:
+        s_conf, s_busca, bx, opt_coords, opt = max(confirmados, key=lambda t: t[0])
+    else:
+        s_conf, s_busca, bx = 0.0, 0.0, x0
+        opt_coords, opt = base_coords, ref
 
-    cp_u = np.column_stack((x_cp, np.concatenate(([0.0], bx[:n_side], [yu_te]))))
-    cp_l = np.column_stack((x_cp, np.concatenate(([0.0], bx[n_side:], [yl_te]))))
+    cp_u, cp_l = par["pontos"](bx)
     return {
         "base_coords": base_coords, "opt_coords": opt_coords,
-        "base_score": 0.0, "best_score": estado["best"], "history": estado["hist"],
-        "control_points": (cp_u, cp_l), "erro_ajuste": ajuste,
+        "base_score": 0.0, "best_score": s_conf, "score_busca": s_busca,
+        "history": estado["hist"],
+        "control_points": (cp_u, cp_l), "erro_ajuste": ajuste, "metodo": par["nome"],
+        "variaveis": bx,
         "re_list": list(re_list), "ref": ref, "opt": opt, "n_avaliacoes": estado["n"],
     }
